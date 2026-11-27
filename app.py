@@ -130,7 +130,25 @@ if not os.environ.get("SECRET_KEY"):
           "Admin logins will not survive a server restart. "
           "Set SECRET_KEY in Render for production.")
 
+# ---------------------------------------------------------------------------
+# Vercel path fix: Vercel forwards requests to the Flask app with the
+# "/api/index" prefix in front of the real path (e.g. "/api/index/health").
+# Strip that prefix here, inside the app itself, so the fix works no
+# matter which file Vercel uses as the entry point (app.py or api/index.py).
+# ---------------------------------------------------------------------------
+_orig_wsgi_app = app.wsgi_app
 
+
+def _strip_vercel_prefix(environ, start_response):
+    path = environ.get("PATH_INFO", "")
+    if path == "/api/index":
+        environ["PATH_INFO"] = "/"
+    elif path.startswith("/api/index/"):
+        environ["PATH_INFO"] = path[len("/api/index"):]
+    return _orig_wsgi_app(environ, start_response)
+
+
+app.wsgi_app = _strip_vercel_prefix
 @app.teardown_appcontext
 def _shutdown_session(exception=None):
     Session.remove()
