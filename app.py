@@ -149,6 +149,23 @@ def _strip_vercel_prefix(environ, start_response):
 
 
 app.wsgi_app = _strip_vercel_prefix
+
+
+# ---------------------------------------------------------------------------
+# CORS: let the browser site (GitHub Pages) call this API. Browsers block a
+# cross-site POST unless the server answers with these headers — without
+# them the browser refuses the request before it even reaches the code
+# (the phone then shows "Server နဲ့ ချိတ်ဆက်လို့မရသေးပါ" even though the
+# server itself is up). The API takes no cookies, so "*" is safe.
+# ---------------------------------------------------------------------------
+@app.after_request
+def _add_cors_headers(resp):
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    return resp
+
+
 @app.teardown_appcontext
 def _shutdown_session(exception=None):
     Session.remove()
