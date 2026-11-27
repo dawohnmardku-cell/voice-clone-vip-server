@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: ko-sai-voice-clone-vip
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1
+    envVars:
+      # The PostgreSQL connection string goes here.
+      # It is set by hand in the Render Dashboard (see README) - do NOT
+      # write the real connection string in this file.
+      - key: DATABASE_URL
+        sync: false
+      - key: SECRET_KEY
+        generateValue: true
