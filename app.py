@@ -16,6 +16,7 @@ IMPORTANT - database:
 import hashlib
 import hmac
 import os
+import re
 import secrets
 import string
 from datetime import datetime, timedelta, timezone
@@ -119,31 +120,42 @@ class Device(Base):
     # Last time this phone called the API (any call). Added 2026-11-28
     # so the admin page can list free users by recent activity.
     last_seen = Column(DateTime, nullable=True)
+    # Client IP and browser User-Agent, recorded on every call so the
+    # admin page can show the phone model (from the User-Agent) and IP.
+    ip_address = Column(String(45), nullable=True)
+    user_agent = Column(String(512), nullable=True)
 
 
 Base.metadata.create_all(engine)
 
 
-def _ensure_device_last_seen():
-    """Add devices.last_seen if the table already exists without it.
+def _ensure_device_columns():
+    """Add newer Device columns if the table already exists without them.
 
     create_all() creates missing tables but never adds a column to an
-    existing table, so a database created before this change needs this
-    ALTER. Check first in Python, then ALTER only if missing - this
+    existing table, so a database created before a change needs ALTERs.
+    Check first in Python, then ALTER only the missing ones - this
     works on both PostgreSQL and SQLite (SQLite has no
     ADD COLUMN IF NOT EXISTS syntax, so the check must happen here).
     """
     from sqlalchemy import inspect, text
+    wanted = {
+        "last_seen": "TIMESTAMP",
+        "ip_address": "VARCHAR(45)",
+        "user_agent": "VARCHAR(512)",
+    }
     try:
         cols = [c["name"] for c in inspect(engine).get_columns("devices")]
-        if "last_seen" not in cols:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE devices ADD COLUMN last_seen TIMESTAMP"))
+        for name, coltype in wanted.items():
+            if name not in cols:
+                with engine.begin() as conn:
+                    conn.execute(text(
+                        "ALTER TABLE devices ADD COLUMN %s %s" % (name, coltype)))
     except Exception as exc:  # noqa: BLE001 - keep the app starting; admin then shows '—'
-        print("NOTE: could not ensure devices.last_seen:", exc)
+        print("NOTE: could not ensure device columns:", exc)
 
 
-_ensure_device_last_seen()
+_ensure_device_columns()
 
 # ---------------------------------------------------------------------------
 # App
@@ -203,6 +215,34 @@ def utcnow() -> datetime:
 
 def iso(dt: datetime) -> str:
     return dt.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _client_ip() -> str:
+    """Real client IP. Behind Vercel the request comes through a proxy,
+    so the visitor's IP is the first entry of X-Forwarded-For."""
+    xff = request.headers.get("X-Forwarded-For", "")
+    if xff:
+        return xff.split(",")[0].strip()[:45]
+    return (request.remote_addr or "")[:45]
+
+
+def _phone_model(user_agent: str) -> str:
+    """Short phone model from a browser User-Agent.
+
+    Android browsers include the model, e.g. "Android 13; SM-A146P".
+    iPhones do not include a model - just "iPhone". Anything else is
+    most likely a desktop browser.
+    """
+    if not user_agent:
+        return "—"
+    m = re.search(r"Android \d+; ([^;)]+)", user_agent)
+    if m:
+        return m.group(1).strip()[:40]
+    if "iPhone" in user_agent:
+        return "iPhone"
+    if "iPad" in user_agent:
+        return "iPad"
+    return "ကွန်ပျူတာ"
 
 
 def generate_code() -> str:
@@ -270,15 +310,20 @@ def free_status():
     db = Session()
     row = db.query(Device).filter_by(device_id=device_id).first()
     now = utcnow()
+    ip = _client_ip()
+    ua = (request.headers.get("User-Agent") or "")[:512]
     if row is None:
         # First time this phone opened the site - record it so the admin
         # page can show it as a free user (a phone using free), even
         # before it has used the free piece.
         row = Device(device_id=device_id, free_used=False,
-                     first_seen=now, free_used_at=None, last_seen=now)
+                     first_seen=now, free_used_at=None, last_seen=now,
+                     ip_address=ip, user_agent=ua)
         db.add(row)
     else:
         row.last_seen = now
+        row.ip_address = ip
+        row.user_agent = ua
     db.commit()
     return jsonify({"free_used": bool(row.free_used)})
 
@@ -293,13 +338,18 @@ def use_free():
     db = Session()
     row = db.query(Device).filter_by(device_id=device_id).first()
     now = utcnow()
+    ip = _client_ip()
+    ua = (request.headers.get("User-Agent") or "")[:512]
     if row is None:
         row = Device(device_id=device_id, free_used=True,
-                     first_seen=now, free_used_at=now, last_seen=now)
+                     first_seen=now, free_used_at=now, last_seen=now,
+                     ip_address=ip, user_agent=ua)
         db.add(row)
     else:
         row.free_used = True
         row.last_seen = now
+        row.ip_address = ip
+        row.user_agent = ua
         if row.free_used_at is None:
             row.free_used_at = now
     db.commit()
@@ -421,18 +471,20 @@ h1{font-size:22px}h2{font-size:18px;margin-top:28px}</style></head><body>
 {% endfor %}
 </table>
 <h2>Free သုံးသူများ ({{ devices|length }})</h2>
-<p>Free သုံးနေတဲ့ဖုန်း တစ်လုံးချင်းစီ — Telegram / Facebook အကောင့် မသိရတဲ့သူတွေလည်း ဒီမှာ ဖုန်းအဖြစ်နဲ့ ပြပါတယ်။ Website က login မတောင်းတဲ့အတွက် ဘယ်အကောင့်လဲဆိုတာ server က မသိနိုင်ပါ။</p>
-<table><tr><th>ဖုန်း</th><th>အခြေအနေ</th><th>ပထမဆုံး ရောက်တဲ့နေ့</th><th>နောက်ဆုံး လှုပ်ရှားမှု</th><th>Free သုံးတဲ့နေ့</th></tr>
+<p>Free သုံးနေတဲ့ဖုန်း တစ်လုံးချင်းစီ — Telegram / Facebook အကောင့် မသိရတဲ့သူတွေလည်း ဒီမှာ ဖုန်းအဖြစ်နဲ့ ပြပါတယ်။ Website က login မတောင်းတဲ့အတွက် ဘယ်အကောင့်လဲဆိုတာ server က မသိနိုင်ပါ။ "ဖုန်း" ကော်လံက IP မဟုတ်ပါ — ဖုန်းတစ်လုံးချင်းစီကို ခွဲခြားဖို့ website က ဖုန်းထဲမှာ သိမ်းထားတဲ့ ကုဒ်ပါ။ IP နဲ့ ဖုန်းအမျိုးအစားကိုလည်း သီးသန့်ပြထားပါတယ်။</p>
+<div style="overflow-x:auto"><table><tr><th>ဖုန်း</th><th>ဖုန်းအမျိုးအစား</th><th>IP</th><th>အခြေအနေ</th><th>ပထမဆုံး ရောက်တဲ့နေ့</th><th>နောက်ဆုံး လှုပ်ရှားမှု</th><th>Free သုံးတဲ့နေ့</th></tr>
 {% for d in devices %}
 <tr>
 <td title="{{ d.device_id }}"><b>📱 {{ d.device_id[:8] }}…</b></td>
+<td title="{{ d.user_agent or '' }}">{{ phone_model(d.user_agent or '') }}</td>
+<td>{{ d.ip_address or '—' }}</td>
 <td>{{ 'Free သုံးပြီး' if d.free_used else 'မသုံးရသေး' }}</td>
 <td>{{ d.first_seen.strftime('%Y-%m-%d %H:%M') }} UTC</td>
 <td>{{ d.last_seen.strftime('%Y-%m-%d %H:%M') if d.last_seen else '—' }} UTC</td>
 <td>{{ d.free_used_at.strftime('%Y-%m-%d %H:%M') if d.free_used_at else '—' }} UTC</td>
 </tr>
 {% endfor %}
-</table></body></html>
+</table></div></body></html>
 """
 
 
@@ -456,6 +508,7 @@ def admin_page():
                .limit(200).all())
     return render_template_string(
         DASHBOARD_HTML, plans=PLANS, codes=codes, q=q, devices=devices,
+        phone_model=_phone_model,
         new_code=request.args.get("new_code"), now=utcnow())
 
 
