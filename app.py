@@ -116,9 +116,34 @@ class Device(Base):
     free_used = Column(Boolean, nullable=False, default=False)
     first_seen = Column(DateTime, nullable=False)
     free_used_at = Column(DateTime, nullable=True)
+    # Last time this phone called the API (any call). Added 2026-11-28
+    # so the admin page can list free users by recent activity.
+    last_seen = Column(DateTime, nullable=True)
 
 
 Base.metadata.create_all(engine)
+
+
+def _ensure_device_last_seen():
+    """Add devices.last_seen if the table already exists without it.
+
+    create_all() creates missing tables but never adds a column to an
+    existing table, so a database created before this change needs this
+    ALTER. Check first in Python, then ALTER only if missing - this
+    works on both PostgreSQL and SQLite (SQLite has no
+    ADD COLUMN IF NOT EXISTS syntax, so the check must happen here).
+    """
+    from sqlalchemy import inspect, text
+    try:
+        cols = [c["name"] for c in inspect(engine).get_columns("devices")]
+        if "last_seen" not in cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE devices ADD COLUMN last_seen TIMESTAMP"))
+    except Exception as exc:  # noqa: BLE001 - keep the app starting; admin then shows '—'
+        print("NOTE: could not ensure devices.last_seen:", exc)
+
+
+_ensure_device_last_seen()
 
 # ---------------------------------------------------------------------------
 # App
@@ -244,7 +269,18 @@ def free_status():
         return jsonify({"ok": False, "error": "missing_device_id"}), 400
     db = Session()
     row = db.query(Device).filter_by(device_id=device_id).first()
-    return jsonify({"free_used": bool(row and row.free_used)})
+    now = utcnow()
+    if row is None:
+        # First time this phone opened the site - record it so the admin
+        # page can show it as a free user (a phone using free), even
+        # before it has used the free piece.
+        row = Device(device_id=device_id, free_used=False,
+                     first_seen=now, free_used_at=None, last_seen=now)
+        db.add(row)
+    else:
+        row.last_seen = now
+    db.commit()
+    return jsonify({"free_used": bool(row.free_used)})
 
 
 @app.route("/api/use_free", methods=["POST"])
@@ -259,10 +295,11 @@ def use_free():
     now = utcnow()
     if row is None:
         row = Device(device_id=device_id, free_used=True,
-                     first_seen=now, free_used_at=now)
+                     first_seen=now, free_used_at=now, last_seen=now)
         db.add(row)
     else:
         row.free_used = True
+        row.last_seen = now
         if row.free_used_at is None:
             row.free_used_at = now
     db.commit()
@@ -382,6 +419,19 @@ h1{font-size:22px}h2{font-size:18px;margin-top:28px}</style></head><body>
 </form>{% endif %}</td>
 </tr>
 {% endfor %}
+</table>
+<h2>Free သုံးသူများ ({{ devices|length }})</h2>
+<p>Free သုံးနေတဲ့ဖုန်း တစ်လုံးချင်းစီ — Telegram / Facebook အကောင့် မသိရတဲ့သူတွေလည်း ဒီမှာ ဖုန်းအဖြစ်နဲ့ ပြပါတယ်။ Website က login မတောင်းတဲ့အတွက် ဘယ်အကောင့်လဲဆိုတာ server က မသိနိုင်ပါ။</p>
+<table><tr><th>ဖုန်း</th><th>အခြေအနေ</th><th>ပထမဆုံး ရောက်တဲ့နေ့</th><th>နောက်ဆုံး လှုပ်ရှားမှု</th><th>Free သုံးတဲ့နေ့</th></tr>
+{% for d in devices %}
+<tr>
+<td title="{{ d.device_id }}"><b>📱 {{ d.device_id[:8] }}…</b></td>
+<td>{{ 'Free သုံးပြီး' if d.free_used else 'မသုံးရသေး' }}</td>
+<td>{{ d.first_seen.strftime('%Y-%m-%d %H:%M') }} UTC</td>
+<td>{{ d.last_seen.strftime('%Y-%m-%d %H:%M') if d.last_seen else '—' }} UTC</td>
+<td>{{ d.free_used_at.strftime('%Y-%m-%d %H:%M') if d.free_used_at else '—' }} UTC</td>
+</tr>
+{% endfor %}
 </table></body></html>
 """
 
@@ -400,8 +450,12 @@ def admin_page():
     if q:
         query = query.filter(Code.code.like("%" + q + "%"))
     codes = query.limit(200).all()
+    devices = (db.query(Device)
+               .order_by(Device.last_seen.desc().nullslast(),
+                         Device.first_seen.desc())
+               .limit(200).all())
     return render_template_string(
-        DASHBOARD_HTML, plans=PLANS, codes=codes, q=q,
+        DASHBOARD_HTML, plans=PLANS, codes=codes, q=q, devices=devices,
         new_code=request.args.get("new_code"), now=utcnow())
 
 
